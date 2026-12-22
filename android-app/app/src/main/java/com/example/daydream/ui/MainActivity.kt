@@ -1,9 +1,11 @@
 package com.example.daydream.ui
 
+import android.app.WallpaperManager
 import android.content.Context
 import android.content.SharedPreferences
 import android.graphics.BitmapFactory
 import android.os.Bundle
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.Image
@@ -11,10 +13,15 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -43,23 +50,14 @@ data class StoryPackage(
 )
 
 // ---------------------------------------------------------------------
-// Phase 6 -- date-gating logic.
-//
-// We store the story's "start date" (as midnight, in epoch milliseconds)
-// in SharedPreferences the first time the app is ever opened. On every
-// later launch we compare today's date against that stored start date to
-// work out which day of the story should be unlocked -- day 1 on the
-// start date itself, day 2 the next calendar day, and so on, capped at
-// the story's total length once it's finished.
-//
-// Using plain millisecond math via Calendar (not java.time) so this
-// works on any minSdk without extra Gradle setup.
+// Phase 6 -- date-gating logic (unchanged).
 // ---------------------------------------------------------------------
 
 private const val PREFS_NAME = "daydream_prefs"
 private const val KEY_START_DATE_MILLIS = "story_start_date_millis"
+private const val KEY_LAST_WALLPAPER_DAY = "last_wallpaper_day"
+private const val LOG_TAG = "DayDream"
 
-/** Returns midnight (00:00:00.000) of today, in the device's local time zone. */
 private fun todayMidnightMillis(): Long {
     val cal = Calendar.getInstance()
     cal.set(Calendar.HOUR_OF_DAY, 0)
@@ -69,11 +67,6 @@ private fun todayMidnightMillis(): Long {
     return cal.timeInMillis
 }
 
-/**
- * Returns the story's start date (midnight, epoch millis). If this is the
- * very first time the app has been opened, today's date is saved as the
- * start date and returned.
- */
 private fun getOrCreateStartDate(prefs: SharedPreferences): Long {
     val existing = prefs.getLong(KEY_START_DATE_MILLIS, -1L)
     if (existing != -1L) return existing
@@ -83,15 +76,32 @@ private fun getOrCreateStartDate(prefs: SharedPreferences): Long {
     return newStart
 }
 
-/**
- * Computes which day of the story should currently be unlocked.
- * Day 1 on the start date itself, incrementing by 1 each following
- * calendar day, capped at totalDays once the story is complete.
- */
 private fun computeCurrentDay(startDateMillis: Long, totalDays: Int): Int {
     val msPerDay = 24L * 60L * 60L * 1000L
     val daysSinceStart = ((todayMidnightMillis() - startDateMillis) / msPerDay).toInt() + 1
     return daysSinceStart.coerceIn(1, totalDays)
+}
+
+// ---------------------------------------------------------------------
+// Phase 7 -- lock screen wallpaper (lock screen only, never home screen).
+//
+// Returns null on success, or an error message on failure, so the UI can
+// show exactly what went wrong instead of a generic failure.
+// ---------------------------------------------------------------------
+private fun setLockScreenWallpaper(context: Context, bitmap: android.graphics.Bitmap): String? {
+    return try {
+        val wallpaperManager = WallpaperManager.getInstance(context)
+        wallpaperManager.setBitmap(
+            bitmap,
+            null,   // visibleCropHint: null = use the whole bitmap
+            true,   // allowBackup
+            WallpaperManager.FLAG_LOCK
+        )
+        null
+    } catch (e: Exception) {
+        Log.e(LOG_TAG, "Setting lock screen wallpaper failed", e)
+        e.message ?: e.javaClass.simpleName
+    }
 }
 
 class MainActivity : ComponentActivity() {
@@ -109,15 +119,42 @@ class MainActivity : ComponentActivity() {
         val chapter = story.chapters.first { it.day == currentDay }
         val bitmap = loadImageFromAssets(chapter.imageFile)
 
+        // Automatic: set the lock screen once per unlocked day.
+        val lastWallpaperDay = prefs.getInt(KEY_LAST_WALLPAPER_DAY, -1)
+        val initialStatus: String
+        if (lastWallpaperDay != currentDay) {
+            val error = setLockScreenWallpaper(this, bitmap)
+            if (error == null) {
+                prefs.edit().putInt(KEY_LAST_WALLPAPER_DAY, currentDay).apply()
+                initialStatus = "Lock screen updated for Day $currentDay."
+            } else {
+                initialStatus = "Couldn't set lock screen: $error"
+            }
+        } else {
+            initialStatus = "Lock screen was already set for Day $currentDay today."
+        }
+
         setContent {
             MaterialTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
+                    var status by remember { mutableStateOf(initialStatus) }
+
                     ChapterScreen(
                         storyTitle = story.title,
                         chapter = chapter,
                         totalDays = story.totalDays,
                         isStoryComplete = isStoryComplete,
-                        bitmap = bitmap
+                        bitmap = bitmap,
+                        statusMessage = status,
+                        onSetLockScreenClick = {
+                            val error = setLockScreenWallpaper(this@MainActivity, bitmap)
+                            status = if (error == null) {
+                                prefs.edit().putInt(KEY_LAST_WALLPAPER_DAY, currentDay).apply()
+                                "Lock screen set for Day $currentDay. Lock the phone to check."
+                            } else {
+                                "Couldn't set lock screen: $error"
+                            }
+                        }
                     )
                 }
             }
@@ -164,11 +201,14 @@ fun ChapterScreen(
     chapter: Chapter,
     totalDays: Int,
     isStoryComplete: Boolean,
-    bitmap: android.graphics.Bitmap
+    bitmap: android.graphics.Bitmap,
+    statusMessage: String,
+    onSetLockScreenClick: () -> Unit
 ) {
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .systemBarsPadding()
             .verticalScroll(rememberScrollState())
             .padding(16.dp),
         horizontalAlignment = Alignment.CenterHorizontally
@@ -193,6 +233,21 @@ fun ChapterScreen(
             text = chapter.title,
             fontSize = 22.sp,
             fontWeight = FontWeight.Bold
+        )
+
+        Spacer(modifier = Modifier.height(12.dp))
+
+        Button(onClick = onSetLockScreenClick) {
+            Text("Set as lock screen")
+        }
+
+        Spacer(modifier = Modifier.height(6.dp))
+
+        Text(
+            text = statusMessage,
+            fontSize = 13.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = 8.dp)
         )
 
         Spacer(modifier = Modifier.height(16.dp))
@@ -222,5 +277,7 @@ fun ChapterScreen(
                 color = MaterialTheme.colorScheme.primary
             )
         }
+
+        Spacer(modifier = Modifier.height(32.dp))
     }
 }
