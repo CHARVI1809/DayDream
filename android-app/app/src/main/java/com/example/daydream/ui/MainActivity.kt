@@ -3,6 +3,7 @@ package com.example.daydream.ui
 import android.app.WallpaperManager
 import android.content.Context
 import android.content.SharedPreferences
+import android.content.pm.ApplicationInfo
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.Bundle
@@ -27,6 +28,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -112,35 +114,48 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
 
         val story = loadStoryPackage()
-
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val startDateMillis = getOrCreateStartDate(prefs)
-        val currentDay = computeCurrentDay(startDateMillis, story.totalDays)
-        val isStoryComplete = currentDay >= story.totalDays &&
-                computeCurrentDay(startDateMillis, Int.MAX_VALUE) > story.totalDays
 
-        val chapter = story.chapters.first { it.day == currentDay }
-        val bitmap = loadImageFromAssets(chapter.imageFile)
-
-        // Automatic: set the lock screen once per unlocked day.
-        val lastWallpaperDay = prefs.getInt(KEY_LAST_WALLPAPER_DAY, -1)
-        val initialStatus: String
-        if (lastWallpaperDay != currentDay) {
-            val error = setLockScreenWallpaper(this, bitmap)
-            if (error == null) {
-                prefs.edit().putInt(KEY_LAST_WALLPAPER_DAY, currentDay).apply()
-                initialStatus = "Lock screen updated for Day $currentDay."
-            } else {
-                initialStatus = "Couldn't set lock screen: $error"
-            }
-        } else {
-            initialStatus = "Lock screen was already set for Day $currentDay today."
-        }
+        // Debug controls only appear in debug builds (the ones Android Studio installs).
+        val isDebug = (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        val msPerDay = 24L * 60L * 60L * 1000L
 
         setContent {
             MaterialTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
-                    var status by remember { mutableStateOf(initialStatus) }
+                    var startMillis by remember { mutableStateOf(getOrCreateStartDate(prefs)) }
+
+                    val currentDay = computeCurrentDay(startMillis, story.totalDays)
+                    val isStoryComplete = currentDay >= story.totalDays &&
+                            computeCurrentDay(startMillis, Int.MAX_VALUE) > story.totalDays
+                    val chapter = story.chapters.first { it.day == currentDay }
+                    val bitmap = remember(currentDay) { loadImageFromAssets(chapter.imageFile) }
+
+                    var status by remember { mutableStateOf("") }
+
+                    // Automatic: set the lock screen once per unlocked day.
+                    LaunchedEffect(currentDay) {
+                        val last = prefs.getInt(KEY_LAST_WALLPAPER_DAY, -1)
+                        if (last != currentDay) {
+                            val error = setLockScreenWallpaper(this@MainActivity, bitmap)
+                            if (error == null) {
+                                prefs.edit().putInt(KEY_LAST_WALLPAPER_DAY, currentDay).apply()
+                                status = "Lock screen updated for Day $currentDay."
+                            } else {
+                                status = "Couldn't set lock screen: $error"
+                            }
+                        } else {
+                            status = "Lock screen was already set for Day $currentDay today."
+                        }
+                    }
+
+                    // Debug day shown on the controls: 1..total, or total+1 meaning "complete".
+                    val debugDay = if (isStoryComplete) story.totalDays + 1 else currentDay
+                    val jumpToDay = { target: Int ->
+                        val day = target.coerceIn(1, story.totalDays + 1)
+                        startMillis = todayMidnightMillis() - (day - 1) * msPerDay
+                        prefs.edit().putLong(KEY_START_DATE_MILLIS, startMillis).apply()
+                    }
 
                     // Phase 8 navigation: simple state, no extra dependencies.
                     var showGallery by remember { mutableStateOf(false) }
@@ -188,7 +203,10 @@ class MainActivity : ComponentActivity() {
                                     "Couldn't set lock screen: $error"
                                 }
                             },
-                            onOpenGallery = { showGallery = true }
+                            onOpenGallery = { showGallery = true },
+                            isDebug = isDebug,
+                            debugDay = debugDay,
+                            onDebugJump = jumpToDay
                         )
                     }
                 }
@@ -258,7 +276,10 @@ fun ChapterScreen(
     bitmap: Bitmap,
     statusMessage: String,
     onSetLockScreenClick: () -> Unit,
-    onOpenGallery: () -> Unit
+    onOpenGallery: () -> Unit,
+    isDebug: Boolean,
+    debugDay: Int,
+    onDebugJump: (Int) -> Unit
 ) {
     Column(
         modifier = Modifier
@@ -309,6 +330,41 @@ fun ChapterScreen(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(horizontal = 8.dp)
         )
+
+        if (isDebug) {
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = "Debug: test day " + (if (debugDay > totalDays) "complete" else "$debugDay"),
+                fontSize = 11.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                val pad = PaddingValues(horizontal = 4.dp)
+                OutlinedButton(
+                    onClick = { onDebugJump(debugDay - 1) },
+                    contentPadding = pad,
+                    modifier = Modifier.weight(1f)
+                ) { Text("Prev", fontSize = 12.sp) }
+                OutlinedButton(
+                    onClick = { onDebugJump(debugDay + 1) },
+                    contentPadding = pad,
+                    modifier = Modifier.weight(1f)
+                ) { Text("Next", fontSize = 12.sp) }
+                OutlinedButton(
+                    onClick = { onDebugJump(totalDays + 1) },
+                    contentPadding = pad,
+                    modifier = Modifier.weight(1f)
+                ) { Text("Complete", fontSize = 12.sp) }
+                OutlinedButton(
+                    onClick = { onDebugJump(1) },
+                    contentPadding = pad,
+                    modifier = Modifier.weight(1f)
+                ) { Text("Day 1", fontSize = 12.sp) }
+            }
+        }
 
         Spacer(modifier = Modifier.height(16.dp))
 
