@@ -15,10 +15,12 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -38,6 +40,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -45,7 +48,7 @@ import org.json.JSONObject
 import java.util.Calendar
 
 // ---------------------------------------------------------------------
-// Data classes -- what we read out of story_package.json.
+// Data classes -- what we read out of stories/<id>/story_package.json.
 // ---------------------------------------------------------------------
 data class Chapter(
     val day: Int,
@@ -55,6 +58,8 @@ data class Chapter(
 )
 
 data class StoryPackage(
+    val id: String,
+    val genre: String,
     val title: String,
     val totalDays: Int,
     val ending: String,
@@ -63,13 +68,19 @@ data class StoryPackage(
 )
 
 // ---------------------------------------------------------------------
-// Phase 6 -- date-gating logic (unchanged).
+// Preferences. Progress is saved PER STORY, so switching stories and
+// coming back resumes where you were.
 // ---------------------------------------------------------------------
 private const val PREFS_NAME = "daydream_prefs"
-private const val KEY_START_DATE_MILLIS = "story_start_date_millis"
-private const val KEY_LAST_WALLPAPER_DAY = "last_wallpaper_day"
+private const val KEY_SELECTED_STORY = "selected_story_id"
+private const val KEY_LAST_WALLPAPER = "last_wallpaper"   // stored as "<storyId>:<day>"
 private const val LOG_TAG = "DayDream"
 
+private fun startKey(storyId: String) = "start_date_$storyId"
+
+// ---------------------------------------------------------------------
+// Date-gating logic (Phase 6), now per story.
+// ---------------------------------------------------------------------
 private fun todayMidnightMillis(): Long {
     val cal = Calendar.getInstance()
     cal.set(Calendar.HOUR_OF_DAY, 0)
@@ -79,12 +90,12 @@ private fun todayMidnightMillis(): Long {
     return cal.timeInMillis
 }
 
-private fun getOrCreateStartDate(prefs: SharedPreferences): Long {
-    val existing = prefs.getLong(KEY_START_DATE_MILLIS, -1L)
+private fun getOrCreateStartDate(prefs: SharedPreferences, storyId: String): Long {
+    val existing = prefs.getLong(startKey(storyId), -1L)
     if (existing != -1L) return existing
 
     val newStart = todayMidnightMillis()
-    prefs.edit().putLong(KEY_START_DATE_MILLIS, newStart).apply()
+    prefs.edit().putLong(startKey(storyId), newStart).apply()
     return newStart
 }
 
@@ -95,8 +106,7 @@ private fun computeCurrentDay(startDateMillis: Long, totalDays: Int): Int {
 }
 
 // ---------------------------------------------------------------------
-// Phase 7 -- lock screen wallpaper (lock screen only, never home screen).
-// Returns null on success, or an error message on failure.
+// Lock screen wallpaper (Phase 7). Returns null on success, else an error.
 // ---------------------------------------------------------------------
 private fun setLockScreenWallpaper(context: Context, bitmap: Bitmap): String? {
     return try {
@@ -109,157 +119,277 @@ private fun setLockScreenWallpaper(context: Context, bitmap: Bitmap): String? {
     }
 }
 
+// ---------------------------------------------------------------------
+// Loading stories from assets/stories/<id>/ (Phase 10).
+// ---------------------------------------------------------------------
+private fun listStoryIds(context: Context): List<String> {
+    val folders = context.assets.list("stories") ?: return emptyList()
+    return folders
+        .filter { id -> context.assets.list("stories/$id")?.contains("story_package.json") == true }
+        .sorted()
+}
+
+private fun loadStoryPackage(context: Context, id: String): StoryPackage {
+    val jsonText = context.assets.open("stories/$id/story_package.json")
+        .bufferedReader()
+        .use { it.readText() }
+
+    val root = JSONObject(jsonText)
+    val chaptersArray = root.getJSONArray("chapters")
+
+    val chapters = mutableListOf<Chapter>()
+    for (i in 0 until chaptersArray.length()) {
+        val c = chaptersArray.getJSONObject(i)
+        chapters.add(
+            Chapter(
+                day = c.getInt("day"),
+                title = c.getString("title"),
+                beat = c.getString("beat"),
+                imageFile = c.getString("image_file")
+            )
+        )
+    }
+
+    // Characters may be objects with a "name" or plain strings; handle both.
+    val names = mutableListOf<String>()
+    val charArray = root.optJSONArray("characters")
+    if (charArray != null) {
+        for (i in 0 until charArray.length()) {
+            val item = charArray.opt(i)
+            val name = if (item is JSONObject) item.optString("name") else item.toString()
+            if (name.isNotBlank()) names.add(name)
+        }
+    }
+
+    // "genre" is added by archive_story.py; fall back to the folder name.
+    val genre = root.optString("genre", "").ifBlank {
+        id.replace("_", " ").replaceFirstChar { it.uppercase() }
+    }
+
+    return StoryPackage(
+        id = id,
+        genre = genre,
+        title = root.getString("title"),
+        totalDays = root.getInt("total_days"),
+        ending = root.optString("ending", ""),
+        characterNames = names,
+        chapters = chapters
+    )
+}
+
+// sampleSize 1 = full size; 4 = quarter size per side (for small thumbnails).
+private fun loadImage(context: Context, storyId: String, filename: String, sampleSize: Int = 1): Bitmap {
+    val options = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+    context.assets.open("stories/$storyId/images/$filename").use { stream ->
+        return BitmapFactory.decodeStream(stream, null, options)!!
+    }
+}
+
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        val story = loadStoryPackage()
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
         // Debug controls only appear in debug builds (the ones Android Studio installs).
         val isDebug = (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
-        val msPerDay = 24L * 60L * 60L * 1000L
 
         setContent {
             MaterialTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
-                    var startMillis by remember { mutableStateOf(getOrCreateStartDate(prefs)) }
+                    val context = LocalContext.current
+                    val storyIds = remember { listStoryIds(context) }
+                    var selectedId by remember {
+                        mutableStateOf(prefs.getString(KEY_SELECTED_STORY, null))
+                    }
 
-                    val currentDay = computeCurrentDay(startMillis, story.totalDays)
-                    val isStoryComplete = currentDay >= story.totalDays &&
-                            computeCurrentDay(startMillis, Int.MAX_VALUE) > story.totalDays
-                    val chapter = story.chapters.first { it.day == currentDay }
-                    val bitmap = remember(currentDay) { loadImageFromAssets(chapter.imageFile) }
-
-                    var status by remember { mutableStateOf("") }
-
-                    // Automatic: set the lock screen once per unlocked day.
-                    LaunchedEffect(currentDay) {
-                        val last = prefs.getInt(KEY_LAST_WALLPAPER_DAY, -1)
-                        if (last != currentDay) {
-                            val error = setLockScreenWallpaper(this@MainActivity, bitmap)
-                            if (error == null) {
-                                prefs.edit().putInt(KEY_LAST_WALLPAPER_DAY, currentDay).apply()
-                                status = "Lock screen updated for Day $currentDay."
-                            } else {
-                                status = "Couldn't set lock screen: $error"
+                    val current = selectedId
+                    if (current == null || current !in storyIds) {
+                        StoryPickerScreen(
+                            storyIds = storyIds,
+                            onPick = { id ->
+                                prefs.edit().putString(KEY_SELECTED_STORY, id).apply()
+                                selectedId = id
                             }
-                        } else {
-                            status = "Lock screen was already set for Day $currentDay today."
-                        }
-                    }
-
-                    // Debug day shown on the controls: 1..total, or total+1 meaning "complete".
-                    val debugDay = if (isStoryComplete) story.totalDays + 1 else currentDay
-                    val jumpToDay = { target: Int ->
-                        val day = target.coerceIn(1, story.totalDays + 1)
-                        startMillis = todayMidnightMillis() - (day - 1) * msPerDay
-                        prefs.edit().putLong(KEY_START_DATE_MILLIS, startMillis).apply()
-                    }
-
-                    // Phase 8 navigation: simple state, no extra dependencies.
-                    var showGallery by remember { mutableStateOf(false) }
-                    var readerDay by remember { mutableStateOf<Int?>(null) }
-
-                    // System back: reader -> gallery -> today.
-                    BackHandler(enabled = showGallery || readerDay != null) {
-                        if (readerDay != null) readerDay = null else showGallery = false
-                    }
-
-                    val openDay = readerDay
-                    when {
-                        openDay != null -> {
-                            val ch = story.chapters.first { it.day == openDay }
-                            ReaderScreen(
-                                chapter = ch,
-                                totalDays = story.totalDays,
-                                bitmap = remember(openDay) { loadImageFromAssets(ch.imageFile) },
-                                onBack = { readerDay = null }
-                            )
-                        }
-
-                        showGallery -> GalleryScreen(
-                            story = story,
-                            currentDay = currentDay,
-                            isStoryComplete = isStoryComplete,
-                            loadThumbnail = { file -> loadImageFromAssets(file, sampleSize = 4) },
-                            onOpenChapter = { readerDay = it },
-                            onBack = { showGallery = false }
                         )
-
-                        else -> ChapterScreen(
-                            storyTitle = story.title,
-                            chapter = chapter,
-                            totalDays = story.totalDays,
-                            isStoryComplete = isStoryComplete,
-                            bitmap = bitmap,
-                            statusMessage = status,
-                            onSetLockScreenClick = {
-                                val error = setLockScreenWallpaper(this@MainActivity, bitmap)
-                                status = if (error == null) {
-                                    prefs.edit().putInt(KEY_LAST_WALLPAPER_DAY, currentDay).apply()
-                                    "Lock screen set for Day $currentDay. Lock the phone to check."
-                                } else {
-                                    "Couldn't set lock screen: $error"
-                                }
-                            },
-                            onOpenGallery = { showGallery = true },
+                    } else {
+                        StoryRoot(
+                            storyId = current,
+                            prefs = prefs,
                             isDebug = isDebug,
-                            debugDay = debugDay,
-                            onDebugJump = jumpToDay
+                            onChangeStory = { selectedId = null }
                         )
                     }
                 }
             }
         }
     }
+}
 
-    private fun loadStoryPackage(): StoryPackage {
-        val jsonText = assets.open("story_package/story_package.json")
-            .bufferedReader()
-            .use { it.readText() }
+// ---------------------------------------------------------------------
+// One story's whole experience: Today -> Gallery -> Reader.
+// ---------------------------------------------------------------------
+@Composable
+private fun StoryRoot(
+    storyId: String,
+    prefs: SharedPreferences,
+    isDebug: Boolean,
+    onChangeStory: () -> Unit
+) {
+    val context = LocalContext.current
+    val msPerDay = 24L * 60L * 60L * 1000L
 
-        val root = JSONObject(jsonText)
-        val chaptersArray = root.getJSONArray("chapters")
+    val story = remember(storyId) { loadStoryPackage(context, storyId) }
+    var startMillis by remember(storyId) { mutableStateOf(getOrCreateStartDate(prefs, storyId)) }
 
-        val chapters = mutableListOf<Chapter>()
-        for (i in 0 until chaptersArray.length()) {
-            val c = chaptersArray.getJSONObject(i)
-            chapters.add(
-                Chapter(
-                    day = c.getInt("day"),
-                    title = c.getString("title"),
-                    beat = c.getString("beat"),
-                    imageFile = c.getString("image_file")
-                )
+    val currentDay = computeCurrentDay(startMillis, story.totalDays)
+    val isStoryComplete = currentDay >= story.totalDays &&
+            computeCurrentDay(startMillis, Int.MAX_VALUE) > story.totalDays
+    val chapter = story.chapters.first { it.day == currentDay }
+    val bitmap = remember(storyId, currentDay) { loadImage(context, storyId, chapter.imageFile) }
+
+    var status by remember(storyId) { mutableStateOf("") }
+
+    // Automatic: set the lock screen once per unlocked day of this story.
+    LaunchedEffect(storyId, currentDay) {
+        val marker = "$storyId:$currentDay"
+        if (prefs.getString(KEY_LAST_WALLPAPER, null) != marker) {
+            val error = setLockScreenWallpaper(context, bitmap)
+            if (error == null) {
+                prefs.edit().putString(KEY_LAST_WALLPAPER, marker).apply()
+                status = "Lock screen updated for Day $currentDay."
+            } else {
+                status = "Couldn't set lock screen: $error"
+            }
+        } else {
+            status = "Lock screen was already set for Day $currentDay today."
+        }
+    }
+
+    // Debug day shown on the controls: 1..total, or total+1 meaning "complete".
+    val debugDay = if (isStoryComplete) story.totalDays + 1 else currentDay
+    val jumpToDay = { target: Int ->
+        val day = target.coerceIn(1, story.totalDays + 1)
+        startMillis = todayMidnightMillis() - (day - 1) * msPerDay
+        prefs.edit().putLong(startKey(storyId), startMillis).apply()
+    }
+
+    var showGallery by remember(storyId) { mutableStateOf(false) }
+    var readerDay by remember(storyId) { mutableStateOf<Int?>(null) }
+
+    // System back: reader -> gallery -> today.
+    BackHandler(enabled = showGallery || readerDay != null) {
+        if (readerDay != null) readerDay = null else showGallery = false
+    }
+
+    val openDay = readerDay
+    when {
+        openDay != null -> {
+            val ch = story.chapters.first { it.day == openDay }
+            ReaderScreen(
+                chapter = ch,
+                totalDays = story.totalDays,
+                bitmap = remember(storyId, openDay) { loadImage(context, storyId, ch.imageFile) },
+                onBack = { readerDay = null }
             )
         }
 
-        // Characters may be objects with a "name" or plain strings; handle both.
-        val names = mutableListOf<String>()
-        val charArray = root.optJSONArray("characters")
-        if (charArray != null) {
-            for (i in 0 until charArray.length()) {
-                val item = charArray.opt(i)
-                val name = if (item is JSONObject) item.optString("name") else item.toString()
-                if (name.isNotBlank()) names.add(name)
+        showGallery -> GalleryScreen(
+            story = story,
+            currentDay = currentDay,
+            isStoryComplete = isStoryComplete,
+            loadThumbnail = { file -> loadImage(context, storyId, file, sampleSize = 4) },
+            onOpenChapter = { readerDay = it },
+            onBack = { showGallery = false }
+        )
+
+        else -> ChapterScreen(
+            story = story,
+            chapter = chapter,
+            isStoryComplete = isStoryComplete,
+            bitmap = bitmap,
+            statusMessage = status,
+            onSetLockScreenClick = {
+                val error = setLockScreenWallpaper(context, bitmap)
+                status = if (error == null) {
+                    prefs.edit().putString(KEY_LAST_WALLPAPER, "$storyId:$currentDay").apply()
+                    "Lock screen set for Day $currentDay. Lock the phone to check."
+                } else {
+                    "Couldn't set lock screen: $error"
+                }
+            },
+            onOpenGallery = { showGallery = true },
+            onChangeStory = onChangeStory,
+            isDebug = isDebug,
+            debugDay = debugDay,
+            onDebugJump = jumpToDay
+        )
+    }
+}
+
+// ---------------------------------------------------------------------
+// Screen 0 (Phase 10): pick a story / genre.
+// ---------------------------------------------------------------------
+@Composable
+fun StoryPickerScreen(
+    storyIds: List<String>,
+    onPick: (String) -> Unit
+) {
+    val context = LocalContext.current
+
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .systemBarsPadding(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item {
+            Column {
+                Text("\uD83C\uDF19 DayDream", fontSize = 26.sp, fontWeight = FontWeight.Bold)
+                Text(
+                    "Let your screen tell you a story",
+                    fontSize = 14.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(modifier = Modifier.height(16.dp))
+                Text("Choose your story", fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
             }
         }
 
-        return StoryPackage(
-            title = root.getString("title"),
-            totalDays = root.getInt("total_days"),
-            ending = root.optString("ending", ""),
-            characterNames = names,
-            chapters = chapters
-        )
-    }
+        if (storyIds.isEmpty()) {
+            item { Text("No stories found in the app assets.") }
+        }
 
-    // sampleSize 1 = full size; 4 = quarter size per side (for small thumbnails).
-    private fun loadImageFromAssets(filename: String, sampleSize: Int = 1): Bitmap {
-        val options = BitmapFactory.Options().apply { inSampleSize = sampleSize }
-        assets.open("story_package/images/$filename").use { stream ->
-            return BitmapFactory.decodeStream(stream, null, options)!!
+        items(storyIds) { id ->
+            val pkg = remember(id) { loadStoryPackage(context, id) }
+            val cover = remember(id) { loadImage(context, id, pkg.chapters.first().imageFile, sampleSize = 4) }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(MaterialTheme.colorScheme.secondaryContainer)
+                    .clickable { onPick(id) }
+                    .padding(12.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Image(
+                    bitmap = cover.asImageBitmap(),
+                    contentDescription = pkg.title,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .width(72.dp)
+                        .aspectRatio(9f / 16f)
+                        .clip(RoundedCornerShape(8.dp))
+                )
+                Column {
+                    Text(pkg.genre, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    Text(pkg.title, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                    Text("${pkg.totalDays} chapters", fontSize = 13.sp)
+                }
+            }
         }
     }
 }
@@ -269,18 +399,20 @@ class MainActivity : ComponentActivity() {
 // ---------------------------------------------------------------------
 @Composable
 fun ChapterScreen(
-    storyTitle: String,
+    story: StoryPackage,
     chapter: Chapter,
-    totalDays: Int,
     isStoryComplete: Boolean,
     bitmap: Bitmap,
     statusMessage: String,
     onSetLockScreenClick: () -> Unit,
     onOpenGallery: () -> Unit,
+    onChangeStory: () -> Unit,
     isDebug: Boolean,
     debugDay: Int,
     onDebugJump: (Int) -> Unit
 ) {
+    val totalDays = story.totalDays
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -290,7 +422,7 @@ fun ChapterScreen(
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Text(
-            text = storyTitle,
+            text = "${story.genre} \u00B7 ${story.title}",
             fontSize = 14.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -313,13 +445,15 @@ fun ChapterScreen(
 
         Spacer(modifier = Modifier.height(12.dp))
 
+        Button(onClick = onSetLockScreenClick) {
+            Text("Set as lock screen")
+        }
+
+        Spacer(modifier = Modifier.height(6.dp))
+
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(onClick = onSetLockScreenClick) {
-                Text("Set as lock screen")
-            }
-            OutlinedButton(onClick = onOpenGallery) {
-                Text("Gallery")
-            }
+            OutlinedButton(onClick = onOpenGallery) { Text("Gallery") }
+            OutlinedButton(onClick = onChangeStory) { Text("Change story") }
         }
 
         Spacer(modifier = Modifier.height(6.dp))
