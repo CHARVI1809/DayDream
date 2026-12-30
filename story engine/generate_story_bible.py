@@ -59,7 +59,7 @@ Generate a Story Bible in JSON format with this exact structure:
   "title": "...",
   "central_question": "the one dramatic question the whole story asks, answered only at the end (e.g. 'Who is draining the sun-forge's fire, and why?')",
   "characters": [
-    {{"name": "...", "description": "physical appearance, clothing, distinguishing features, and an explicit SCALE/SIZE anchor relative to a human (e.g. 'fox-sized, no taller than knee-height on an adult'). Be very specific and consistent — this will be reused verbatim in every image prompt across all {chapters} days."}}
+    {{"name": "...", "description": "physical appearance, clothing, distinguishing features, and an explicit SCALE/SIZE anchor relative to a human (e.g. 'fox-sized, no taller than knee-height on an adult'). Be very specific and consistent.", "visual_tag": "8-15 words: ONLY the most recognisable visible features (main clothing colours, one distinctive item, species or build). NO numbers, heights or measurements. This short tag is what the image model actually sees, so make it vivid and unmistakable. OPTIONAL field "image_name": include it ONLY if the character's name contains digits or a code (e.g. 'Unit 09'); give a plain phrase such as 'the giant robot', because image models print such names as garbled text on the picture."}}
   ],
   "protagonist_arc": "what the hero WANTS, the flaw or fear that holds them back, and how overcoming it decides the ending",
   "antagonist": "who or what opposes the hero. It must be either one of the characters listed above (so it can appear in images) or a drawable environmental force",
@@ -70,6 +70,8 @@ Generate a Story Bible in JSON format with this exact structure:
   "world_rules": "any magic systems, technology rules, or constraints that must stay consistent",
   "ending": "how the story concludes, and how it answers the central question",
   "art_style": "a consistent visual style description for a VERTICAL 9:16 mobile wallpaper composition (do not describe it as 16:9 or landscape)",
+  "setting_tag": "6-12 words: the place in a nutshell, for use inside every image prompt",
+  "style_tag": "8-14 words: the look (lighting, colour palette, mood), for use inside every image prompt",
   "chapter_outline": [
     {{"day": 1, "act": "setup", "title": "a short, evocative chapter title (3-6 words)", "beat": "one sentence describing the single visible action or moment in this chapter's image", "text": "60-80 words of vivid prose for this chapter", "quote": "one memorable line, max 12 words"}}
   ]
@@ -85,6 +87,7 @@ Story structure requirements:
 
 Chapter requirements:
 - "beat" is for the IMAGE. It must describe a SPECIFIC, VISUALLY DISTINCT physical action or event — something happening, not a static state. AVOID beats like "the trio stands before X" or "they look out at Y together" — these render as generic group-portrait poses that make consecutive chapters visually indistinguishable. Prefer clear physical action: reaching, climbing, striking, falling, discovering, fleeing, building, breaking — a decisive moment with visible motion, even in a quiet scene.
+- Beats must contain NO readable text, labels, stamps, numbers, ID codes, screens with words, or writing of any kind (image models draw these as garbled gibberish). Show at most TWO characters in a beat. When a clue object appears in a beat, make it large and in the foreground.
 - "text" is for READING. 60-80 words, vivid and concrete, third person, past tense. It must describe the same moment as the beat (so it matches the wallpaper) and may add what the characters feel, hear or say. Include one short line of dialogue from a named character in most chapters. Only use characters from the characters list.
 - "quote" is a single line (max 12 words): either a line of dialogue from this chapter or a caption in the chapter's mood. It is shown under the wallpaper.
 - Each chapter's title must be short (3-6 words) and evocative, like a real chapter title (e.g. "The Chasm Leap", "Sora Awakens"), not a restatement of the beat.
@@ -175,6 +178,25 @@ def validate_story_quality(data: dict) -> None:
         print("WARNING: missing antagonist.")
     if not data.get("protagonist_arc"):
         print("WARNING: missing protagonist_arc.")
+
+    for character in data.get("characters", []):
+        tag = (character.get("visual_tag") or "").strip()
+        if not tag:
+            print(f"WARNING: character {character.get('name')!r} has no visual_tag.")
+        if re.search(r"\d", character.get("name", "")) and not (character.get("image_name") or "").strip():
+            print(f"WARNING: character {character.get('name')!r} has digits in its name but no image_name; "
+                  "image models will print it as garbled text. Add an image_name such as 'the giant robot'.")
+        if tag and re.search(r"\d", tag):
+            print(f"WARNING: visual_tag for {character.get('name')!r} contains numbers; image models ignore them.")
+    for key in ("setting_tag", "style_tag"):
+        if not (data.get(key) or "").strip():
+            print(f"WARNING: missing {key}.")
+
+    text_risk = re.compile(r"\b(stamp\w*|label\w*|inscri\w*|engrav\w*|written|writing|reads|sign|code|id|number\w*|text|letters?)\b", re.IGNORECASE)
+    for entry in data["chapter_outline"]:
+        found = sorted({m.group(0).lower() for m in text_risk.finditer(entry.get("beat", ""))})
+        if found:
+            print(f"WARNING: day {entry.get('day')} beat has words that make image models draw text ({', '.join(found)}). Edit the beat by hand.")
 
     clues = data.get("recurring_clues") or []
     if not (3 <= len(clues) <= 4):
