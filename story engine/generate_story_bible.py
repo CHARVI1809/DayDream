@@ -35,6 +35,7 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 from google import genai
+from google.genai import types
 
 # ---------------------------------------------------------------------------
 # Config
@@ -59,7 +60,7 @@ Generate a Story Bible in JSON format with this exact structure:
   "title": "...",
   "central_question": "the one dramatic question the whole story asks, answered only at the end (e.g. 'Who is draining the sun-forge's fire, and why?')",
   "characters": [
-    {{"name": "...", "description": "physical appearance, clothing, distinguishing features, and an explicit SCALE/SIZE anchor relative to a human (e.g. 'fox-sized, no taller than knee-height on an adult'). Be very specific and consistent.", "visual_tag": "8-15 words: ONLY the most recognisable visible features (main clothing colours, one distinctive item, species or build). NO numbers, heights or measurements. This short tag is what the image model actually sees, so make it vivid and unmistakable. OPTIONAL field "image_name": include it ONLY if the character's name contains digits or a code (e.g. 'Unit 09'); give a plain phrase such as 'the giant robot', because image models print such names as garbled text on the picture."}}
+    {{"name": "...", "description": "physical appearance, clothing, distinguishing features, and an explicit SCALE/SIZE anchor relative to a human (e.g. 'fox-sized, no taller than knee-height on an adult'). Be very specific and consistent.", "visual_tag": "8-18 words: ONLY the most recognisable visible features (main clothing colours, one distinctive item, species or build, AND hair colour and style for any human character, since image models change unstated features between pictures). NO numbers, heights or measurements. This short tag is what the image model actually sees, so make it vivid and unmistakable.", "image_name": "a plain generic phrase used INSTEAD of the name in image prompts, e.g. 'the young woman', 'the tall man', 'the giant robot', 'the fox spirit'. Image models print character names as garbled text on the picture, so names must never reach them. Make it unique per character.""}}
   ],
   "protagonist_arc": "what the hero WANTS, the flaw or fear that holds them back, and how overcoming it decides the ending",
   "antagonist": "who or what opposes the hero. It must be either one of the characters listed above (so it can appear in images) or a drawable environmental force",
@@ -88,6 +89,9 @@ Story structure requirements:
 Chapter requirements:
 - "beat" is for the IMAGE. It must describe a SPECIFIC, VISUALLY DISTINCT physical action or event — something happening, not a static state. AVOID beats like "the trio stands before X" or "they look out at Y together" — these render as generic group-portrait poses that make consecutive chapters visually indistinguishable. Prefer clear physical action: reaching, climbing, striking, falling, discovering, fleeing, building, breaking — a decisive moment with visible motion, even in a quiet scene.
 - Beats must contain NO readable text, labels, stamps, numbers, ID codes, screens with words, or writing of any kind (image models draw these as garbled gibberish). Show at most TWO characters in a beat. When a clue object appears in a beat, make it large and in the foreground.
+- Image models cannot reliably draw two subjects physically holding each other (grabbing, lifting, carrying, hugging). Prefer beats built on reaching, looming, chasing, standoffs or one character's solo action. If such contact is essential to the story, write it so a tight close-up of the hand and the object it grips can show it.
+- The characters shown in a beat are the ones physically present in that moment. If a main character takes part in the moment, put them in the beat (at most two). The chapter's "text" must stay consistent with the beat: do not describe a character standing right there if the beat leaves them out; they may speak off-screen or be mentioned instead.
+- The LAST chapter's beat must show the story's PAYOFF, the image a reader would remember as the ending (for example the place burning, the lost object returned, the gate opening), not a quiet portrait. A wide, dramatic composition is best and characters are optional.
 - "text" is for READING. 60-80 words, vivid and concrete, third person, past tense. It must describe the same moment as the beat (so it matches the wallpaper) and may add what the characters feel, hear or say. Include one short line of dialogue from a named character in most chapters. Only use characters from the characters list.
 - "quote" is a single line (max 12 words): either a line of dialogue from this chapter or a caption in the chapter's mood. It is shown under the wallpaper.
 - Each chapter's title must be short (3-6 words) and evocative, like a real chapter title (e.g. "The Chasm Leap", "Sora Awakens"), not a restatement of the beat.
@@ -123,6 +127,8 @@ def call_gemini(prompt: str) -> str:
     response = client.models.generate_content(
         model=MODEL_NAME,
         contents=prompt,
+        # JSON mode: the model is forced to return valid JSON (fixes unescaped quotes).
+        config=types.GenerateContentConfig(response_mime_type="application/json"),
     )
     return response.text
 
@@ -183,9 +189,9 @@ def validate_story_quality(data: dict) -> None:
         tag = (character.get("visual_tag") or "").strip()
         if not tag:
             print(f"WARNING: character {character.get('name')!r} has no visual_tag.")
-        if re.search(r"\d", character.get("name", "")) and not (character.get("image_name") or "").strip():
-            print(f"WARNING: character {character.get('name')!r} has digits in its name but no image_name; "
-                  "image models will print it as garbled text. Add an image_name such as 'the giant robot'.")
+        if not (character.get("image_name") or "").strip():
+            print(f"WARNING: character {character.get('name')!r} has no image_name; image models may print the name "
+                  "as garbled text on the picture. Add one such as 'the woman' or 'the giant robot'.")
         if tag and re.search(r"\d", tag):
             print(f"WARNING: visual_tag for {character.get('name')!r} contains numbers; image models ignore them.")
     for key in ("setting_tag", "style_tag"):
@@ -272,13 +278,17 @@ def main():
 
     print(f"Generating Story Bible — genre: {args.genre}, mood: {args.mood}, chapters: {args.chapters}")
     prompt = build_prompt(args.genre, args.mood, args.chapters)
-    raw_response = call_gemini(prompt)
-
-    cleaned = clean_json_text(raw_response)
-    try:
-        story_bible = json.loads(cleaned)
-    except json.JSONDecodeError as e:
-        sys.exit(f"ERROR: Model output was not valid JSON: {e}\n\nRaw output:\n{raw_response}")
+    story_bible = None
+    for attempt in range(1, 4):  # the model sometimes returns broken JSON; retry up to 3 times
+        raw_response = call_gemini(prompt)
+        try:
+            story_bible = json.loads(clean_json_text(raw_response))
+            break
+        except json.JSONDecodeError as e:
+            print(f"  Attempt {attempt}: output was not valid JSON ({e}).")
+            Path("last_bad_output.txt").write_text(raw_response, encoding="utf-8")
+    if story_bible is None:
+        sys.exit("ERROR: 3 attempts gave invalid JSON. Raw output of the last one saved to last_bad_output.txt")
 
     validate_story_bible(story_bible, args.chapters)
 

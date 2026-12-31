@@ -117,7 +117,9 @@ TEXT_RISK_WORDS = re.compile(
     re.IGNORECASE,
 )
 
-GENERIC_FIRST_WORDS = {"unit", "the", "a", "an", "dr", "mr", "mrs", "ms", "captain", "chief", "lord", "lady"}
+GENERIC_FIRST_WORDS = {"unit", "the", "a", "an", "dr", "mr", "mrs", "ms", "captain", "chief", "lord", "lady",
+                       "high", "low", "king", "queen", "prince", "princess", "sir", "dame", "master",
+                       "general", "commander", "constable", "professor", "doctor", "old", "young", "great"}
 
 
 # ---------------------------------------------------------------------------
@@ -206,7 +208,12 @@ def apply_image_names(scene: str, characters: list) -> str:
             at_sentence_start = before == "" or before.endswith((".", "!", "?", ":"))
             return alias[:1].upper() + alias[1:] if at_sentence_start else alias
 
-        names = "|".join(re.escape(v) for v in name_variants(character))
+        variants = name_variants(character)
+        full = re.escape(character["name"].strip())
+        singles = [re.escape(v) for v in variants if v != character["name"].strip()]
+        # Full name matches in any case; first/last name only with their exact capital
+        # letter, so a name part like "High" never replaces the ordinary word "high".
+        names = full + (r"|(?-i:" + "|".join(singles) + r")" if singles else "")
         lead = ARTICLE_LEAD if alias.lower().startswith("the ") else ""
         scene = re.sub(lead + r"\b(?:" + names + r")\b", swap, scene, flags=re.IGNORECASE)
     return scene

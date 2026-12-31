@@ -61,11 +61,18 @@ MAX_RETRIES_PER_DAY = 2
 RETRY_BACKOFF_SECONDS = 10
 
 
-def call_cloudflare_image(account_id: str, api_token: str, prompt: str) -> bytes:
+DEFAULT_STEPS = 8  # schnell max is 8; more steps = better prompt following (~96 neurons/image)
+
+
+def call_cloudflare_image(account_id: str, api_token: str, prompt: str,
+                          steps: int = DEFAULT_STEPS) -> bytes:
     url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/{MODEL_NAME}"
     headers = {"Authorization": f"Bearer {api_token}"}
 
-    response = requests.post(url, headers=headers, json={"prompt": prompt}, timeout=120)
+    payload = {"prompt": prompt, "steps": steps}
+    # NOTE: the REST API rejects a "seed" field (400 error), so we don't send one.
+    # Each call without a seed already gives a different random image.
+    response = requests.post(url, headers=headers, json=payload, timeout=120)
 
     if response.status_code == 429:
         raise RuntimeError(f"Rate limited (429): {response.text}")
@@ -157,7 +164,8 @@ def day_filename(output_dir: Path, day: int) -> Path:
 
 
 def generate_all_images(prompts: list, account_id: str, api_token: str,
-                         output_dir: Path, force: bool, use_letterbox: bool) -> dict:
+                         output_dir: Path, force: bool, use_letterbox: bool,
+                         steps: int = DEFAULT_STEPS) -> dict:
     output_dir.mkdir(parents=True, exist_ok=True)
     total = len(prompts)
     status = {}
@@ -177,13 +185,13 @@ def generate_all_images(prompts: list, account_id: str, api_token: str,
             status[day] = "done"
             continue
 
-        print(f"  Day {day:02d}/{total}: generating image...")
+        print(f"  Day {day:02d}/{total}: generating image (steps={steps})...")
 
         square_bytes = None
         last_error = None
         for attempt in range(1, MAX_RETRIES_PER_DAY + 1):
             try:
-                square_bytes = call_cloudflare_image(account_id, api_token, image_prompt)
+                square_bytes = call_cloudflare_image(account_id, api_token, image_prompt, steps)
                 break
             except Exception as e:
                 last_error = e
@@ -239,7 +247,9 @@ def main():
     parser.add_argument("--force", action="store_true", help="Regenerate every image even if it already exists")
     parser.add_argument("--letterbox", action="store_true", help="Use blurred-background letterboxing instead of cropping (crop is now the default — letterboxing had visible seam/blur artifacts in testing)")
     parser.add_argument("--days", type=int, nargs="+", default=None, help="Only generate specific day numbers, e.g. --days 1 6 14 (for spot-checking before committing full quota)")
+    parser.add_argument("--steps", type=int, default=DEFAULT_STEPS, help="Diffusion steps, 1-8 (default 8). More steps follow the prompt better.")
     args = parser.parse_args()
+    args.steps = max(1, min(8, args.steps))
 
     load_dotenv()
 
@@ -266,7 +276,7 @@ def main():
     print(f"Generating {len(prompts)} images via Cloudflare Workers AI (model: {MODEL_NAME})...")
     print(f"Square output -> {TARGET_WIDTH}x{TARGET_HEIGHT} vertical, mode: {mode}\n")
 
-    status = generate_all_images(prompts, account_id, api_token, output_dir, args.force, args.letterbox)
+    status = generate_all_images(prompts, account_id, api_token, output_dir, args.force, args.letterbox, args.steps)
 
     validate_images(status, expected_count=len(prompts), output_dir=output_dir)
 
