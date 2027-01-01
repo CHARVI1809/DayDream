@@ -8,7 +8,7 @@ Android app can read directly — no live API calls needed at runtime.
 Output structure:
     output/story_package/
         story_package.json   <- all metadata: title, characters, chapters
-                                 (day, title, beat, image filename)
+                                 (day, title, beat, text, quote, image filename)
         images/
             day_01.png
             day_02.png
@@ -76,6 +76,11 @@ def build_package(story_bible: dict, image_prompts: list) -> dict:
             "day": day,
             "title": entry.get("title") or prompt_entry.get("title") or f"Day {day}",
             "beat": entry["beat"],
+            # Longer reader text and a one-line quote (older bibles have neither;
+            # the app falls back to the beat when "text" is empty).
+            "text": entry.get("text", ""),
+            "quote": entry.get("quote", ""),
+            "act": entry.get("act", ""),
             "image_file": f"day_{day:02d}.png",
         })
 
@@ -84,6 +89,7 @@ def build_package(story_bible: dict, image_prompts: list) -> dict:
         "characters": story_bible["characters"],
         "setting": story_bible["setting"],
         "ending": story_bible["ending"],
+        "central_question": story_bible.get("central_question", ""),
         "total_days": len(chapters),
         "chapters": chapters,
     }
